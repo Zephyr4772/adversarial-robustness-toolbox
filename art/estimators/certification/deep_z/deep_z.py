@@ -33,12 +33,14 @@ class ZonoDenseLayer(torch.nn.Module):
     Bias is only added to the zeroth term.
     """
 
-    def __init__(self, in_features: int, out_features: int):
+    def __init__(self, in_features: int, out_features: int, bias: bool = True):
         super().__init__()
         self.weight = torch.nn.Parameter(
             torch.normal(mean=torch.zeros(out_features, in_features), std=torch.ones(out_features, in_features))
         )
-        self.bias = torch.nn.Parameter(torch.normal(mean=torch.zeros(out_features), std=torch.ones(out_features)))
+        self.bias: torch.nn.Parameter | None = None
+        if bias:
+            self.bias = torch.nn.Parameter(torch.normal(mean=torch.zeros(out_features), std=torch.ones(out_features)))
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward(x)
@@ -61,7 +63,9 @@ class ZonoDenseLayer(torch.nn.Module):
         :param x: concrete input to the dense layer.
         :return: concrete dense layer outputs.
         """
-        x = torch.matmul(x, torch.transpose(self.weight, 0, 1)) + self.bias
+        x = torch.matmul(x, torch.transpose(self.weight, 0, 1))
+        if self.bias is not None:
+            x = x + self.bias
         return x
 
     def zonotope_matmul(self, x: torch.Tensor) -> torch.Tensor:
@@ -81,7 +85,8 @@ class ZonoDenseLayer(torch.nn.Module):
         :param x: zonotope input to have the bias added.
         :return: zonotope with the bias added to the central (first) term.
         """
-        x[0] = x[0] + self.bias
+        if self.bias is not None:
+            x[0] = x[0] + self.bias
         return x
 
 
@@ -218,6 +223,7 @@ class ZonoConv(torch.nn.Module):
         stride: int | tuple[int, int],
         dilation: int | tuple[int, int] = 1,
         padding: int | tuple[int, int] = 0,
+        bias: bool = True,
     ):
         super().__init__()
         self.conv = torch.nn.Conv2d(
@@ -229,11 +235,13 @@ class ZonoConv(torch.nn.Module):
             padding=padding,
             bias=False,
         )
-        self.bias = torch.nn.Parameter(
-            torch.zeros(
-                out_channels,
+        self.bias: torch.nn.Parameter | None = None
+        if bias:
+            self.bias = torch.nn.Parameter(
+                torch.zeros(
+                    out_channels,
+                )
             )
-        )
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward(x)
@@ -257,10 +265,12 @@ class ZonoConv(torch.nn.Module):
         :return: concrete convolutional layer outputs.
         """
         x = self.conv(x)
-        bias = torch.unsqueeze(self.bias, dim=-1)
-        bias = torch.unsqueeze(bias, dim=-1)
-        bias = torch.unsqueeze(bias, dim=0)
-        return x + bias
+        if self.bias is not None:
+            bias = torch.unsqueeze(self.bias, dim=-1)
+            bias = torch.unsqueeze(bias, dim=-1)
+            bias = torch.unsqueeze(bias, dim=0)
+            x = x + bias
+        return x
 
     def zonotope_add(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -270,10 +280,11 @@ class ZonoConv(torch.nn.Module):
         :param x: zonotope input to have the bias added.
         :return: zonotope with the bias added to the central (first) term.
         """
-        # unsqueeze to broadcast along height and width
-        bias = torch.unsqueeze(self.bias, dim=-1)
-        bias = torch.unsqueeze(bias, dim=-1)
-        x[0] = x[0] + bias
+        if self.bias is not None:
+            # unsqueeze to broadcast along height and width
+            bias = torch.unsqueeze(self.bias, dim=-1)
+            bias = torch.unsqueeze(bias, dim=-1)
+            x[0] = x[0] + bias
         return x
 
 

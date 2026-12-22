@@ -31,6 +31,11 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
+from art.estimators.certification.conversion import (
+    check_convolution,
+    convert_optimizer,
+    get_device,
+)
 from art.estimators.certification.interval.interval import (
     PyTorchIntervalBounds,
     PyTorchIntervalConv2D,
@@ -53,11 +58,15 @@ class ConvertedModel(torch.nn.Module):
     which uses abstract operations
     """
 
-    def __init__(self, model: torch.nn.Module, channels_first: bool, input_shape: tuple[int, ...]):
+    def __init__(
+        self, model: torch.nn.Module, channels_first: bool, input_shape: tuple[int, ...], device_type: str = "gpu"
+    ):
         super().__init__()
+        # Pairs of the original and the converted parameters, only used to convert the optimizer
+        self.parameter_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
         modules = []
         self.interim_shapes: list[tuple] = []
-        self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        self.device = get_device(device_type)
         self.forward_mode: str
         self.forward_mode = "abstract"
         self.reshape_op_num = -1
@@ -70,7 +79,9 @@ class ConvertedModel(torch.nn.Module):
             module.register_forward_hook(forward_hook)
 
         if channels_first:
-            input_for_hook = torch.rand(input_shape).to(self.device)
+            # The original model has not been moved to `self.device`
+            model_device = next((parameter.device for parameter in model.parameters()), self.device)
+            input_for_hook = torch.rand(input_shape).to(model_device)
         else:
             raise ValueError("Please provide data in channels first format")
 
@@ -82,6 +93,7 @@ class ConvertedModel(torch.nn.Module):
             weights_to_supply = None
             bias_to_supply = None
             if isinstance(module, torch.nn.modules.conv.Conv2d):
+                check_convolution(module)
                 if module.weight is not None:
                     weights_to_supply = torch.tensor(np.copy(module.weight.data.cpu().detach().numpy())).to(self.device)
                 if module.bias is not None:
@@ -98,13 +110,22 @@ class ConvertedModel(torch.nn.Module):
                     device=self.device,
                     dilation=module.dilation,  # type: ignore
                     padding=module.padding,  # type: ignore
+                    bias=module.bias is not None,
                 )
+                self.parameter_pairs.append((module.weight, interval_conv.conv.weight))
+                if module.bias is not None and interval_conv.bias_to_grad is not None:
+                    self.parameter_pairs.append((module.bias, interval_conv.bias_to_grad))
 
                 self.ops.append(interval_conv)
             elif isinstance(module, torch.nn.modules.linear.Linear):
-                interval_dense = PyTorchIntervalDense(in_features=module.in_features, out_features=module.out_features)
+                interval_dense = PyTorchIntervalDense(
+                    in_features=module.in_features, out_features=module.out_features, bias=module.bias is not None
+                )
                 interval_dense.weight.data = module.weight.data.to(self.device)
-                interval_dense.bias.data = module.bias.data.to(self.device)
+                self.parameter_pairs.append((module.weight, interval_dense.weight))
+                if module.bias is not None and interval_dense.bias is not None:
+                    interval_dense.bias.data = module.bias.data.to(self.device)
+                    self.parameter_pairs.append((module.bias, interval_dense.bias))
                 self.ops.append(interval_dense)
 
             elif isinstance(module, torch.nn.modules.activation.ReLU):
@@ -271,24 +292,15 @@ class PyTorchIBPClassifier(PyTorchIntervalBounds, PyTorchClassifier):
             "directly building a certifier network with the "
             "custom layers found in art.estimators.certification.interval.interval.py\n"
         )
-        converted_model = ConvertedModel(model, channels_first, input_shape)
+        converted_model = ConvertedModel(model, channels_first, input_shape, device_type)
 
         if TYPE_CHECKING:
-            converted_optimizer: torch.optim.Adam | torch.optim.SGD | None
+            converted_optimizer: torch.optim.Optimizer | None
         if optimizer is not None:
-            opt_state_dict = optimizer.state_dict()
-            if isinstance(optimizer, torch.optim.Adam):
-                logger.info("Converting Adam Optimiser")
-                converted_optimizer = torch.optim.Adam(converted_model.parameters(), lr=1e-4)
-            elif isinstance(optimizer, torch.optim.SGD):
-                logger.info("Converting SGD Optimiser")
-                converted_optimizer = torch.optim.SGD(converted_model.parameters(), lr=1e-4)
-            else:
-                raise ValueError("Optimiser not supported for conversion")
-
-            converted_optimizer.load_state_dict(opt_state_dict)
+            converted_optimizer = convert_optimizer(optimizer, converted_model.parameter_pairs)
         else:
             converted_optimizer = None
+        converted_model.parameter_pairs.clear()
 
         self.provided_concrete_to_interval = concrete_to_interval
 

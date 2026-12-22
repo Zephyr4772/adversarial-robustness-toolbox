@@ -32,13 +32,15 @@ class PyTorchIntervalDense(torch.nn.Module):
     Class implementing a dense layer for the interval (box) domain.
     """
 
-    def __init__(self, in_features: int, out_features: int):
+    def __init__(self, in_features: int, out_features: int, bias: bool = True):
         super().__init__()
 
         self.weight = torch.nn.Parameter(
             torch.normal(mean=torch.zeros(out_features, in_features), std=torch.ones(out_features, in_features))
         )
-        self.bias = torch.nn.Parameter(torch.normal(mean=torch.zeros(out_features), std=torch.ones(out_features)))
+        self.bias: torch.nn.Parameter | None = None
+        if bias:
+            self.bias = torch.nn.Parameter(torch.normal(mean=torch.zeros(out_features), std=torch.ones(out_features)))
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward(x)
@@ -53,7 +55,7 @@ class PyTorchIntervalDense(torch.nn.Module):
         center = (x[:, 1] + x[:, 0]) / 2
         radius = (x[:, 1] - x[:, 0]) / 2
 
-        center = torch.matmul(center, torch.transpose(self.weight, 0, 1)) + self.bias
+        center = self.concrete_forward(center)
         radius = torch.matmul(radius, torch.abs(torch.transpose(self.weight, 0, 1)))
 
         center = torch.unsqueeze(center, dim=1)
@@ -68,7 +70,10 @@ class PyTorchIntervalDense(torch.nn.Module):
         :param x: concrete input to the convolutional layer.
         :return: output of the convolutional layer on x
         """
-        return torch.matmul(x, torch.transpose(self.weight, 0, 1)) + self.bias
+        x = torch.matmul(x, torch.transpose(self.weight, 0, 1))
+        if self.bias is not None:
+            x = x + self.bias
+        return x
 
 
 class PyTorchIntervalConv2D(torch.nn.Module):
@@ -85,7 +90,7 @@ class PyTorchIntervalConv2D(torch.nn.Module):
         device: str | torch.device,
         stride: int | tuple[int, int] = 1,
         padding: int | tuple[int, int] = 0,
-        dilation: int | tuple[int, int] = 0,
+        dilation: int | tuple[int, int] = 1,
         bias: bool = True,
         supplied_input_weights: torch.Tensor | None = None,
         supplied_input_bias: torch.Tensor | None = None,
@@ -284,15 +289,14 @@ class PyTorchIntervalConv2D(torch.nn.Module):
         :param x: interval representation of the datapoint.
         :return: output of the convolutional layer on x
         """
-        if self.bias is None:
-            raise ValueError("self.bias is None, therefore this function cannot calculate the forward pass.")
-
         x = torch.reshape(x, (x.shape[0], 2, -1))
 
         center = (x[:, 1] + x[:, 0]) / 2
         radius = (x[:, 1] - x[:, 0]) / 2
 
-        center = torch.matmul(center, torch.transpose(self.dense_weights, 0, 1)) + self.bias
+        center = torch.matmul(center, torch.transpose(self.dense_weights, 0, 1))
+        if self.bias is not None:
+            center = center + self.bias
         radius = torch.matmul(radius, torch.abs(torch.transpose(self.dense_weights, 0, 1)))
 
         center = torch.unsqueeze(center, dim=1)
